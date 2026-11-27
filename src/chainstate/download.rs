@@ -782,6 +782,12 @@ fn partial_path(dest: &Path) -> PathBuf {
     ))
 }
 
+/// Only a growing `.partial` counts as progress. A stale-partial restart deletes the file, so a
+/// shorter (or empty) partial must not refill the retry budget.
+fn made_progress(before: u64, after: u64) -> bool {
+    after > before
+}
+
 /// [`download_resumable`] in a loop: transient failures back off and resume from the `.partial`
 /// file. Gives up only after `max_retries` consecutive attempts that made no progress.
 fn download_with_retries(
@@ -800,7 +806,7 @@ fn download_with_retries(
             Err(e) if is_transient(&e) => e,
             Err(e) => return Err(e),
         };
-        if partial_len() != before {
+        if made_progress(before, partial_len()) {
             failures = 0;
         }
         failures += 1;
@@ -1595,6 +1601,16 @@ mod tests {
         assert!(!is_transient(&err));
         assert_eq!(requests.load(Ordering::SeqCst), 2);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_a_growing_partial_counts_as_progress() {
+        assert!(made_progress(0, 1));
+        assert!(made_progress(100, 200));
+        assert!(!made_progress(100, 100));
+        // Stale partial deleted, then the fresh request failed before or shortly after any bytes
+        assert!(!made_progress(100, 0));
+        assert!(!made_progress(100, 50));
     }
 
     #[test]
