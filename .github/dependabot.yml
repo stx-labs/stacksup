@@ -1,0 +1,32 @@
+version: 2
+updates:
+
+  # Maintain dependencies for GitHub Actions
+  - package-ecosystem: "github-actions"
+    target-branch: "main"
+    directory: "/"
+    schedule:
+      interval: "daily"
+    # Disable version updates; security updates still open PRs
+    # https://docs.github.com/en/code-security/supply-chain-security/keeping-your-dependencies-updated-automatically/configuration-options-for-dependency-updates#open-pull-requests-limit
+    open-pull-requests-limit: 0
+
+  # Maintain Rust crates (Cargo.lock)
+  - package-ecosystem: "cargo"
+    target-branch: "main"
+    directory: "/"
+    schedule:
+      interval: "daily"
+    # Disable version updates; security updates still open PRs
+    open-pull-requests-limit: 0
+
+  # Maintain the docker:cli base image in the release Dockerfile
+  - package-ecosystem: "docker"
+    target-branch: "main"
+    directory: "/"
+    schedule:
+      interval: "daily"
+    ignore:
+      # Docker CLI major upgrades are done manually
+      - dependency-name: "docker"
+        update-types: ["version-update:semver-major"]
