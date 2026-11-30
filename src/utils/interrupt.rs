@@ -1,20 +1,30 @@
-//! Exit on Ctrl-C / SIGTERM even when stacksup runs as PID 1.
+//! Exit on Ctrl-C / SIGTERM when stacksup runs as PID 1.
 //!
 //! In the container image stacksup is PID 1, and the kernel never applies the default "terminate"
 //! action to PID 1: without a handler, Ctrl-C is silently ignored (a long archive extraction just
 //! redraws its progress bar and keeps going) and `docker stop` waits out its SIGKILL timeout.
-//! Natively this matches the default behavior. Everything interruptible is resumable: downloads
-//! keep their `.partial`, and restores re-extract into a fresh temp dir.
+//! Everything interruptible is resumable: downloads keep their `.partial`, and restores re-extract
+//! into a fresh temp dir.
 //!
-//! Signals that were already ignored at startup stay ignored, so `nohup stacksup ... &` and
-//! background jobs in scripts behave as before. SIGHUP is never touched (nohup relies on it).
+//! Anywhere else nothing is installed: the default action terminates by the signal itself, which
+//! shells rely on (bash aborts `stacksup chainstate download; stacksup start` on Ctrl-C only when
+//! the child died *by* SIGINT, not when it exited 130).
+//!
+//! Signals already ignored at startup stay ignored. SIGHUP is never touched (nohup relies on it).
 
-/// Install the handlers. Call once, first thing in `main`.
+/// Install the handlers when running as PID 1. Call once, first thing in `main`.
 pub fn install() {
     #[cfg(unix)]
+    if std::process::id() == 1 {
+        install_exit_handlers();
+    }
+}
+
+#[cfg(unix)]
+fn install_exit_handlers() {
     for sig in [libc::SIGINT, libc::SIGTERM] {
         // SAFETY: plain sigaction calls with zero-initialized structs; the handler only calls the
-        // async-signal-safe `write` and `_exit`.
+        // async-signal-safe `_exit`.
         unsafe {
             let mut current: libc::sigaction = std::mem::zeroed();
             if libc::sigaction(sig, std::ptr::null(), &mut current) != 0
@@ -30,15 +40,12 @@ pub fn install() {
     }
 }
 
+/// Exits immediately with the conventional 128+signal code. Deliberately prints nothing: a write
+/// to a stderr pipe nobody drains blocks forever, which would bring back the unkillable process.
 #[cfg(unix)]
 extern "C" fn on_signal(sig: libc::c_int) {
-    // Leading newline: don't leave the message glued to a progress bar line.
-    const MSG: &[u8] = b"\nInterrupted\n";
-    // SAFETY: both are async-signal-safe.
-    unsafe {
-        libc::write(libc::STDERR_FILENO, MSG.as_ptr().cast(), MSG.len());
-        libc::_exit(128 + sig);
-    }
+    // SAFETY: async-signal-safe, never returns.
+    unsafe { libc::_exit(128 + sig) }
 }
 
 // Tested against the real binary in tests/interrupt.rs.

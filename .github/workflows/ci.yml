@@ -30,8 +30,15 @@ jobs:
       - name: Build
         run: cargo build --locked
 
+      # tests/interrupt.rs runs stacksup as PID 1 via `unshare --user --pid`; Ubuntu 24.04 blocks
+      # unprivileged user namespaces through AppArmor by default.
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
       - name: Run tests
         run: cargo test --locked
+        env:
+          STACKSUP_REQUIRE_PID1_TEST: "1"
 
   clippy:
     name: Clippy
