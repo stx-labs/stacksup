@@ -62,6 +62,35 @@ jobs:
       - name: Run clippy
         run: cargo clippy --all-targets --locked -- -D warnings
 
+  # macOS coverage so release-only targets can't break unnoticed: native arm64 tests, plus the
+  # same x86_64 cross-compile the Release workflow does (Intel macOS runners are being phased out).
+  macos:
+    name: Build & test (macOS)
+    runs-on: macos-26
+    permissions:
+      contents: read
+    env:
+      # Same floor as the release binaries (see release.yml).
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        run: |
+          rustup toolchain install
+          rustup target add x86_64-apple-darwin
+          rustup show
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+
+      # tests/interrupt.rs skips its PID 1 case off Linux.
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Cross-compile x86_64
+        run: cargo build --locked --target x86_64-apple-darwin
+
   # Static musl binaries for the docker image, built on native runners (no QEMU compiles).
   build-binary:
     name: Build binary (${{ matrix.target }})
