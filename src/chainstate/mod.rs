@@ -114,6 +114,17 @@ pub fn status(deployment: &Deployment, data_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Stacks tip from the chainstate headers DB. `block_height` has no index in either headers table,
+/// so a bare `MAX(block_height)` scans every row: on mainnet that's millions of rows spread over a
+/// ~60 GB file and takes minutes. Both tables do index `burn_header_height`, so seek to the newest
+/// burn height first and take the highest block among just those rows (one tenure's worth).
+const STACKS_TIP_SQL: &str = "SELECT MAX(h) FROM (\
+       SELECT MAX(block_height) AS h FROM nakamoto_block_headers \
+         WHERE burn_header_height = (SELECT MAX(burn_header_height) FROM nakamoto_block_headers) \
+       UNION ALL \
+       SELECT MAX(block_height) AS h FROM block_headers \
+         WHERE burn_header_height = (SELECT MAX(burn_header_height) FROM block_headers))";
+
 /// The node's canonical view, read from its on-disk sqlite DBs (read-only opens are safe while the
 /// node runs).
 ///
@@ -158,16 +169,9 @@ fn node_tip(deployment: &Deployment, data_dir: &Path) -> Tip {
     }
 
     if headers_db.exists() {
-        match open(&headers_db).and_then(|conn| {
-            conn.query_row(
-                "SELECT MAX(h) FROM (\
-                   SELECT MAX(block_height) AS h FROM nakamoto_block_headers \
-                   UNION ALL \
-                   SELECT MAX(block_height) AS h FROM block_headers)",
-                [],
-                |row| row.get::<_, Option<u64>>(0),
-            )
-        }) {
+        match open(&headers_db)
+            .and_then(|conn| conn.query_row(STACKS_TIP_SQL, [], |row| row.get::<_, Option<u64>>(0)))
+        {
             Ok(Some(stx)) => tip.stacks = Some(stx),
             Ok(None) => tip.note = Some("headers db has no blocks yet".into()),
             Err(e) => tip.note = Some(format!("could not read headers db ({e})")),
@@ -397,21 +401,61 @@ mod tests {
         )
         .unwrap();
         let headers = rusqlite::Connection::open(node.join("chainstate/vm/index.sqlite")).unwrap();
+        // Same burn_header_height indexes as stacks-core (block_height is unindexed there).
         headers
             .execute_batch(
-                "CREATE TABLE nakamoto_block_headers(block_height INTEGER);\n\
-                 CREATE TABLE block_headers(block_height INTEGER);",
+                "CREATE TABLE nakamoto_block_headers(block_height INTEGER, burn_header_height INTEGER);\n\
+                 CREATE INDEX naka_block_headers_by_burn_ht ON nakamoto_block_headers(burn_header_height);\n\
+                 CREATE TABLE block_headers(block_height INTEGER, burn_header_height INTEGER);\n\
+                 CREATE INDEX block_headers_burn_header_height ON block_headers(burn_header_height);",
             )
             .unwrap();
+        // The tip tenure (newest burn height) holds several blocks; an older tenure is listed after
+        // it to make sure row order doesn't matter.
+        for (stx, burn) in [
+            (headers_stx - 2, sortition_btc),
+            (headers_stx, sortition_btc),
+            (headers_stx - 1, sortition_btc),
+            (headers_stx - 3, sortition_btc - 1),
+        ] {
+            headers
+                .execute(
+                    "INSERT INTO nakamoto_block_headers VALUES (?1, ?2)",
+                    rusqlite::params![stx, burn],
+                )
+                .unwrap();
+        }
         headers
-            .execute(
-                "INSERT INTO nakamoto_block_headers VALUES (?1)",
-                rusqlite::params![headers_stx],
-            )
+            .execute("INSERT INTO block_headers VALUES (726, 700)", [])
             .unwrap();
-        headers
-            .execute("INSERT INTO block_headers VALUES (726)", [])
+    }
+
+    #[test]
+    fn stacks_tip_query_only_reads_headers_via_index() {
+        let dir = temp_dir("plan");
+        write_node_dbs(&dir, 3026, 10602);
+        let conn = rusqlite::Connection::open(
+            dir.join("chainstate/stacks-node/krypton/chainstate/vm/index.sqlite"),
+        )
+        .unwrap();
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {STACKS_TIP_SQL}"))
             .unwrap();
+        let plan: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        // Every step touching a headers table must go through an index. A bare MAX(block_height)
+        // shows up as "SEARCH <table>" with no index, which is really a full table read.
+        let touches_headers = |step: &str| {
+            step.contains(" nakamoto_block_headers") || step.contains(" block_headers")
+        };
+        assert!(plan.iter().any(|step| touches_headers(step)), "{plan:#?}");
+        for step in plan.iter().filter(|step| touches_headers(step)) {
+            assert!(step.contains("USING"), "unindexed read in plan: {plan:#?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
