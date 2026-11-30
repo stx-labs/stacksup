@@ -84,10 +84,15 @@ jobs:
           - target: aarch64-unknown-linux-musl
             runner: ubuntu-24.04-arm
             docker_arch: arm64
+          # Both macOS targets build on the newest Apple Silicon image, pinned so `macos-latest`
+          # migrations can't change a release underneath us. x86_64 is cross-compiled: GitHub's
+          # Intel macOS images are being phased out (macos-13 is already gone).
           - target: x86_64-apple-darwin
-            runner: macos-13
+            runner: macos-26
+            lipo_arch: x86_64
           - target: aarch64-apple-darwin
-            runner: macos-latest
+            runner: macos-26
+            lipo_arch: arm64
     steps:
       - name: Checkout release commit
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -104,7 +109,19 @@ jobs:
           rustup target add ${{ matrix.target }}
 
       - name: Build
+        # Explicit macOS floor (Big Sur, the first release with Apple Silicon) for both rustc and
+        # the C deps (ring, zstd-sys), instead of whatever the runner's SDK defaults to.
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '11.0'
         run: cargo build --release --locked --target ${{ matrix.target }}
+
+      # Cross-compiled binaries can't be run on the build host, so at least assert the architecture.
+      - name: Verify macOS binary architecture
+        if: contains(matrix.target, 'apple-darwin')
+        run: |
+          ARCHS="$(lipo -archs target/${{ matrix.target }}/release/stacksup)"
+          echo "stacksup architectures: $ARCHS"
+          test "$ARCHS" = "${{ matrix.lipo_arch }}"
 
       - name: Package
         run: |
