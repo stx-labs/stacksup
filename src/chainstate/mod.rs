@@ -131,7 +131,7 @@ fn canonical_tips(conn: &rusqlite::Connection) -> rusqlite::Result<(u64, Option<
     use rusqlite::OptionalExtension;
 
     // Canonical burn tip, with stacks-core's tie-break.
-    let (mut sortition_id, btc, epoch2_stx): (String, u64, u64) = conn.query_row(
+    let (burn_tip, btc, epoch2_stx): (String, u64, u64) = conn.query_row(
         "SELECT sortition_id, block_height, canonical_stacks_tip_height FROM snapshots \
          WHERE pox_valid = 1 ORDER BY block_height DESC, burn_header_hash ASC LIMIT 1",
         [],
@@ -150,28 +150,60 @@ fn canonical_tips(conn: &rusqlite::Connection) -> rusqlite::Result<(u64, Option<
 
     // Nakamoto: the highest tip recorded for the burn tip's sortition, walking back through parent
     // sortitions if none was recorded there yet (e.g. a burn block with no new stacks blocks).
-    let mut tip_at = conn.prepare(
-        "SELECT block_height FROM stacks_chain_tips_by_burn_view WHERE sortition_id = ?1 \
-         ORDER BY block_height DESC LIMIT 1",
-    )?;
-    let mut parent_of =
-        conn.prepare("SELECT parent_sortition_id FROM snapshots WHERE sortition_id = ?1")?;
-    for _ in 0..TIP_SEARCH_DEPTH {
-        if let Some(stx) = tip_at
-            .query_row([&sortition_id], |row| row.get(0))
-            .optional()?
-        {
-            return Ok((btc, Some(stx)));
+    // Same two passes as stacks-core's `get_canonical_nakamoto_tip_hash_and_height_and_burn_view`:
+    // a bounded walk over `stacks_chain_tips_by_burn_view`, then, if that comes up empty (a node
+    // migrated to sortition schema 11 that hasn't recorded a new-style tip yet), an unbounded walk
+    // over the legacy `stacks_chain_tips` from the burn tip again. Reaching a sortition with no
+    // parent ends either walk with no tip, as upstream.
+    let tip_at = |table: &str, start: &str, depth: Option<usize>| -> rusqlite::Result<Walk> {
+        let mut tip_at = conn.prepare(&format!(
+            "SELECT block_height FROM {table} WHERE sortition_id = ?1 \
+             ORDER BY block_height DESC LIMIT 1"
+        ))?;
+        let mut parent_of =
+            conn.prepare("SELECT parent_sortition_id FROM snapshots WHERE sortition_id = ?1")?;
+        let mut sortition_id = start.to_string();
+        let mut steps = 0;
+        while depth.is_none_or(|depth| steps < depth) {
+            if let Some(stx) = tip_at
+                .query_row([&sortition_id], |row| row.get(0))
+                .optional()?
+            {
+                return Ok(Walk::Found(stx));
+            }
+            match parent_of
+                .query_row([&sortition_id], |row| row.get::<_, String>(0))
+                .optional()?
+            {
+                Some(parent) if parent != sortition_id => sortition_id = parent,
+                _ => return Ok(Walk::Genesis),
+            }
+            steps += 1;
         }
-        match parent_of
-            .query_row([&sortition_id], |row| row.get(0))
-            .optional()?
-        {
-            Some(parent) if parent != sortition_id => sortition_id = parent,
-            _ => break,
-        }
-    }
-    Ok((btc, None))
+        Ok(Walk::GaveUp)
+    };
+    let stx = match tip_at(
+        "stacks_chain_tips_by_burn_view",
+        &burn_tip,
+        Some(TIP_SEARCH_DEPTH),
+    )? {
+        Walk::Found(stx) => Some(stx),
+        Walk::Genesis => None,
+        Walk::GaveUp => match tip_at("stacks_chain_tips", &burn_tip, None)? {
+            Walk::Found(stx) => Some(stx),
+            Walk::Genesis | Walk::GaveUp => None,
+        },
+    };
+    Ok((btc, stx))
+}
+
+/// How a walk back through parent sortitions ended.
+enum Walk {
+    Found(u64),
+    /// Ran out of parents.
+    Genesis,
+    /// Hit the depth bound first.
+    GaveUp,
 }
 
 /// The node's canonical view, read from its on-disk sortition DB (read-only opens are safe while
@@ -434,6 +466,8 @@ mod tests {
              CREATE TABLE epochs(start_block_height INTEGER, end_block_height INTEGER, \
                epoch_id INTEGER);\n\
              CREATE TABLE stacks_chain_tips_by_burn_view(sortition_id TEXT PRIMARY KEY, \
+               block_height INTEGER);\n\
+             CREATE TABLE stacks_chain_tips(sortition_id TEXT PRIMARY KEY, \
                block_height INTEGER);",
         )
         .unwrap();
@@ -519,6 +553,60 @@ mod tests {
         });
         assert_eq!(tip.bitcoin, Some(3026));
         assert_eq!(tip.stacks, Some(10602));
+    }
+
+    /// A schema-11 migration leaves `stacks_chain_tips_by_burn_view` empty while the legacy
+    /// table still holds the tip. The bounded walk must give up (the chain is longer than the
+    /// bound) and the legacy table must be searched from the burn tip.
+    #[test]
+    fn nakamoto_tip_falls_back_to_legacy_chain_tips_after_migration() {
+        let tip = tip_for("legacy", |dir| {
+            write_sortition_db(dir, EPOCH_30, &[], &[]);
+            let conn = rusqlite::Connection::open(
+                dir.join("chainstate/stacks-node/krypton/burnchain/sortition/marf.sqlite"),
+            )
+            .unwrap();
+            conn.execute_batch("BEGIN").unwrap();
+            let len = TIP_SEARCH_DEPTH as u64 + 10;
+            for i in 0..len {
+                let parent = if i == 0 {
+                    "genesis-parent".into()
+                } else {
+                    format!("s{}", i - 1)
+                };
+                conn.execute(
+                    "INSERT INTO snapshots VALUES (?1, ?2, ?3, ?1, 1, 0)",
+                    rusqlite::params![format!("s{i}"), parent, 1000 + i],
+                )
+                .unwrap();
+            }
+            // the legacy tip sits near genesis, beyond the bounded walk's reach
+            conn.execute("INSERT INTO stacks_chain_tips VALUES ('s3', 10602)", [])
+                .unwrap();
+            conn.execute_batch("COMMIT").unwrap();
+        });
+        assert_eq!(tip.bitcoin, Some(1000 + TIP_SEARCH_DEPTH as u64 + 9));
+        assert_eq!(tip.stacks, Some(10602));
+    }
+
+    #[test]
+    fn nakamoto_walk_stops_at_genesis_without_searching_legacy() {
+        // short chain: the bounded walk reaches genesis, which ends the search as upstream does
+        let tip = tip_for("genesis", |dir| {
+            write_sortition_db(
+                dir,
+                EPOCH_30,
+                &[("a", "none", 3025, true, 0), ("b", "a", 3026, true, 0)],
+                &[],
+            );
+            let conn = rusqlite::Connection::open(
+                dir.join("chainstate/stacks-node/krypton/burnchain/sortition/marf.sqlite"),
+            )
+            .unwrap();
+            conn.execute("INSERT INTO stacks_chain_tips VALUES ('a', 10602)", [])
+                .unwrap();
+        });
+        assert_eq!(tip.stacks, None);
     }
 
     #[test]
