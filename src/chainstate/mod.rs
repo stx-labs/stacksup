@@ -114,32 +114,75 @@ pub fn status(deployment: &Deployment, data_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Stacks tip from the chainstate headers DB. `block_height` has no index in either headers table,
-/// so a bare `MAX(block_height)` scans every row: on mainnet that's millions of rows spread over a
-/// ~60 GB file and takes minutes. Both tables do index `burn_header_height`, so seek to the newest
-/// burn height first and take the highest block among just those rows (one tenure's worth).
-const STACKS_TIP_SQL: &str = "SELECT MAX(h) FROM (\
-       SELECT MAX(block_height) AS h FROM nakamoto_block_headers \
-         WHERE burn_header_height = (SELECT MAX(burn_header_height) FROM nakamoto_block_headers) \
-       UNION ALL \
-       SELECT MAX(block_height) AS h FROM block_headers \
-         WHERE burn_header_height = (SELECT MAX(burn_header_height) FROM block_headers))";
+/// `StacksEpochId::Epoch30` in stacks-core: from this epoch on, the canonical Stacks tip lives in
+/// `stacks_chain_tips_by_burn_view` instead of the burn snapshot itself.
+const EPOCH_30: i64 = 0x03000;
 
-/// The node's canonical view, read from its on-disk sqlite DBs (read-only opens are safe while the
-/// node runs).
-///
-/// Bitcoin height: latest pox-valid snapshot in the sortition DB. Stacks height: MAX over the
-/// chainstate headers DB (nakamoto_block_headers + epoch2 block_headers), NOT the sortition
-/// snapshot's canonical_stacks_tip_height, which only advances per *burn* block and so lags by up
-/// to a tenure's worth of stacks blocks post-Nakamoto.
+/// How far back through parent sortitions to look for a recorded Nakamoto tip before giving up.
+/// Same bound as stacks-core's `STACKS_TIPS_BY_BURN_VIEW_SEARCH_DEPTH`; in practice the tip is
+/// found at the canonical burn tip or a few sortitions back.
+const TIP_SEARCH_DEPTH: usize = 4200;
+
+/// The node's canonical (bitcoin height, stacks height), read the same way stacks-core does it
+/// (`SortitionDB::get_canonical_stacks_chain_tip_hash_and_height`), so it matches the node's RPC
+/// and ignores fork blocks that are on disk but not canonical. Every lookup is keyed on an index
+/// in the (small) sortition DB; the ~60 GB headers DB is never opened.
+fn canonical_tips(conn: &rusqlite::Connection) -> rusqlite::Result<(u64, Option<u64>)> {
+    use rusqlite::OptionalExtension;
+
+    // Canonical burn tip, with stacks-core's tie-break.
+    let (mut sortition_id, btc, epoch2_stx): (String, u64, u64) = conn.query_row(
+        "SELECT sortition_id, block_height, canonical_stacks_tip_height FROM snapshots \
+         WHERE pox_valid = 1 ORDER BY block_height DESC, burn_header_hash ASC LIMIT 1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let epoch: i64 = conn.query_row(
+        "SELECT epoch_id FROM epochs WHERE start_block_height <= ?1 AND ?1 < end_block_height \
+         LIMIT 1",
+        [btc],
+        |row| row.get(0),
+    )?;
+    if epoch < EPOCH_30 {
+        // Epoch 2.x: one stacks block per burn block, so the snapshot's own tip is current.
+        return Ok((btc, Some(epoch2_stx)));
+    }
+
+    // Nakamoto: the highest tip recorded for the burn tip's sortition, walking back through parent
+    // sortitions if none was recorded there yet (e.g. a burn block with no new stacks blocks).
+    let mut tip_at = conn.prepare(
+        "SELECT block_height FROM stacks_chain_tips_by_burn_view WHERE sortition_id = ?1 \
+         ORDER BY block_height DESC LIMIT 1",
+    )?;
+    let mut parent_of =
+        conn.prepare("SELECT parent_sortition_id FROM snapshots WHERE sortition_id = ?1")?;
+    for _ in 0..TIP_SEARCH_DEPTH {
+        if let Some(stx) = tip_at
+            .query_row([&sortition_id], |row| row.get(0))
+            .optional()?
+        {
+            return Ok((btc, Some(stx)));
+        }
+        match parent_of
+            .query_row([&sortition_id], |row| row.get(0))
+            .optional()?
+        {
+            Some(parent) if parent != sortition_id => sortition_id = parent,
+            _ => break,
+        }
+    }
+    Ok((btc, None))
+}
+
+/// The node's canonical view, read from its on-disk sortition DB (read-only opens are safe while
+/// the node runs). See [`canonical_tips`].
 fn node_tip(deployment: &Deployment, data_dir: &Path) -> Tip {
     let mode = deployment.net.node.burnchain_mode.as_str();
     let node_dir = data_dir.join("chainstate/stacks-node").join(mode);
     let sort_db = node_dir.join("burnchain/sortition/marf.sqlite");
-    let headers_db = node_dir.join("chainstate/vm/index.sqlite");
     let mut tip = Tip {
         service: "stacks-node",
-        source: "node chainstate dbs (on disk)".into(),
+        source: "node sortition db (on disk)".into(),
         stacks: None,
         bitcoin: None,
         note: None,
@@ -152,32 +195,20 @@ fn node_tip(deployment: &Deployment, data_dir: &Path) -> Tip {
         return tip;
     }
 
-    let open = |db: &Path| {
-        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-    };
-
-    match open(&sort_db).and_then(|conn| {
-        conn.query_row(
-            "SELECT block_height FROM snapshots WHERE pox_valid = 1 \
-             ORDER BY block_height DESC LIMIT 1",
-            [],
-            |row| row.get::<_, u64>(0),
-        )
-    }) {
-        Ok(btc) => tip.bitcoin = Some(btc),
-        Err(e) => tip.note = Some(format!("could not read sortition db ({e})")),
-    }
-
-    if headers_db.exists() {
-        match open(&headers_db)
-            .and_then(|conn| conn.query_row(STACKS_TIP_SQL, [], |row| row.get::<_, Option<u64>>(0)))
-        {
-            Ok(Some(stx)) => tip.stacks = Some(stx),
-            Ok(None) => tip.note = Some("headers db has no blocks yet".into()),
-            Err(e) => tip.note = Some(format!("could not read headers db ({e})")),
+    match rusqlite::Connection::open_with_flags(
+        &sort_db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .and_then(|conn| canonical_tips(&conn))
+    {
+        Ok((btc, stx)) => {
+            tip.bitcoin = Some(btc);
+            tip.stacks = stx;
+            if stx.is_none() {
+                tip.note = Some("no canonical stacks tip recorded yet".into());
+            }
         }
-    } else {
-        tip.note = Some(format!("no headers db at {}", headers_db.display()));
+        Err(e) => tip.note = Some(format!("could not read sortition db ({e})")),
     }
     tip
 }
@@ -384,91 +415,129 @@ mod tests {
         dir
     }
 
-    /// Fabricate the two node DBs with known heights.
-    fn write_node_dbs(data_dir: &std::path::Path, sortition_btc: u64, headers_stx: u64) {
-        let node = data_dir.join("chainstate/stacks-node/krypton");
-        std::fs::create_dir_all(node.join("burnchain/sortition")).unwrap();
-        std::fs::create_dir_all(node.join("chainstate/vm")).unwrap();
-        let sort =
-            rusqlite::Connection::open(node.join("burnchain/sortition/marf.sqlite")).unwrap();
-        sort.execute_batch(
-            "CREATE TABLE snapshots(block_height INTEGER, canonical_stacks_tip_height INTEGER, pox_valid INTEGER);",
+    /// A sortition DB with the columns `canonical_tips` reads, keyed like stacks-core's.
+    /// Snapshots are `(sortition_id, parent, burn height, pox_valid, epoch2 stacks tip)`;
+    /// tips are `(sortition_id, stacks height)` rows of `stacks_chain_tips_by_burn_view`.
+    fn write_sortition_db(
+        data_dir: &std::path::Path,
+        epoch_id: i64,
+        snapshots: &[(&str, &str, u64, bool, u64)],
+        tips: &[(&str, u64)],
+    ) {
+        let dir = data_dir.join("chainstate/stacks-node/krypton/burnchain/sortition");
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = rusqlite::Connection::open(dir.join("marf.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE snapshots(sortition_id TEXT PRIMARY KEY, parent_sortition_id TEXT, \
+               block_height INTEGER, burn_header_hash TEXT, pox_valid INTEGER, \
+               canonical_stacks_tip_height INTEGER);\n\
+             CREATE TABLE epochs(start_block_height INTEGER, end_block_height INTEGER, \
+               epoch_id INTEGER);\n\
+             CREATE TABLE stacks_chain_tips_by_burn_view(sortition_id TEXT PRIMARY KEY, \
+               block_height INTEGER);",
         )
         .unwrap();
-        sort.execute(
-            "INSERT INTO snapshots VALUES (?1, 0, 1)",
-            rusqlite::params![sortition_btc],
+        conn.execute(
+            "INSERT INTO epochs VALUES (0, 9223372036854775807, ?1)",
+            [epoch_id],
         )
         .unwrap();
-        let headers = rusqlite::Connection::open(node.join("chainstate/vm/index.sqlite")).unwrap();
-        // Same burn_header_height indexes as stacks-core (block_height is unindexed there).
-        headers
-            .execute_batch(
-                "CREATE TABLE nakamoto_block_headers(block_height INTEGER, burn_header_height INTEGER);\n\
-                 CREATE INDEX naka_block_headers_by_burn_ht ON nakamoto_block_headers(burn_header_height);\n\
-                 CREATE TABLE block_headers(block_height INTEGER, burn_header_height INTEGER);\n\
-                 CREATE INDEX block_headers_burn_header_height ON block_headers(burn_header_height);",
+        for (id, parent, btc, valid, stx) in snapshots {
+            conn.execute(
+                "INSERT INTO snapshots VALUES (?1, ?2, ?3, ?1, ?4, ?5)",
+                rusqlite::params![id, parent, btc, valid, stx],
             )
             .unwrap();
-        // The tip tenure (newest burn height) holds several blocks; an older tenure is listed after
-        // it to make sure row order doesn't matter.
-        for (stx, burn) in [
-            (headers_stx - 2, sortition_btc),
-            (headers_stx, sortition_btc),
-            (headers_stx - 1, sortition_btc),
-            (headers_stx - 3, sortition_btc - 1),
-        ] {
-            headers
-                .execute(
-                    "INSERT INTO nakamoto_block_headers VALUES (?1, ?2)",
-                    rusqlite::params![stx, burn],
-                )
-                .unwrap();
         }
-        headers
-            .execute("INSERT INTO block_headers VALUES (726, 700)", [])
+        for (id, stx) in tips {
+            conn.execute(
+                "INSERT INTO stacks_chain_tips_by_burn_view VALUES (?1, ?2)",
+                rusqlite::params![id, stx],
+            )
             .unwrap();
+        }
     }
 
-    #[test]
-    fn stacks_tip_query_only_reads_headers_via_index() {
-        let dir = temp_dir("plan");
-        write_node_dbs(&dir, 3026, 10602);
-        let conn = rusqlite::Connection::open(
-            dir.join("chainstate/stacks-node/krypton/chainstate/vm/index.sqlite"),
-        )
-        .unwrap();
-        let mut stmt = conn
-            .prepare(&format!("EXPLAIN QUERY PLAN {STACKS_TIP_SQL}"))
-            .unwrap();
-        let plan: Vec<String> = stmt
-            .query_map([], |row| row.get::<_, String>(3))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect();
-        // Every step touching a headers table must go through an index. A bare MAX(block_height)
-        // shows up as "SEARCH <table>" with no index, which is really a full table read.
-        let touches_headers = |step: &str| {
-            step.contains(" nakamoto_block_headers") || step.contains(" block_headers")
-        };
-        assert!(plan.iter().any(|step| touches_headers(step)), "{plan:#?}");
-        for step in plan.iter().filter(|step| touches_headers(step)) {
-            assert!(step.contains("USING"), "unindexed read in plan: {plan:#?}");
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn node_tip_reads_headers_db_not_sortition_snapshot() {
-        let dir = temp_dir("tip");
-        write_node_dbs(&dir, 3026, 10602);
+    fn tip_for(name: &str, write: impl FnOnce(&std::path::Path)) -> Tip {
+        let dir = temp_dir(name);
+        write(&dir);
         let s = deployment("network = \"testnet\"\n[stacks-node]\nmode = \"enabled\"");
         let tip = node_tip(&s, &dir);
-        assert_eq!(tip.bitcoin, Some(3026));
-        // stacks height must come from the headers db (the sortition snapshot
-        // said 0 and lags per burn block post-Nakamoto)
-        assert_eq!(tip.stacks, Some(10602));
         let _ = std::fs::remove_dir_all(&dir);
+        tip
+    }
+
+    #[test]
+    fn nakamoto_tip_comes_from_chain_tips_not_the_snapshot() {
+        let tip = tip_for("naka", |dir| {
+            write_sortition_db(
+                dir,
+                EPOCH_30,
+                &[("a", "a", 3025, true, 0), ("b", "a", 3026, true, 0)],
+                &[("a", 10590), ("b", 10602)],
+            )
+        });
+        assert_eq!(tip.bitcoin, Some(3026));
+        // the snapshot's canonical_stacks_tip_height (0) lags post-Nakamoto
+        assert_eq!(tip.stacks, Some(10602));
+    }
+
+    #[test]
+    fn nakamoto_tip_walks_back_to_the_last_recorded_sortition() {
+        let tip = tip_for("walk", |dir| {
+            write_sortition_db(
+                dir,
+                EPOCH_30,
+                &[
+                    ("a", "a", 3024, true, 0),
+                    ("b", "a", 3025, true, 0),
+                    ("c", "b", 3026, true, 0),
+                ],
+                &[("a", 10590)],
+            )
+        });
+        assert_eq!(tip.bitcoin, Some(3026));
+        assert_eq!(tip.stacks, Some(10590));
+    }
+
+    #[test]
+    fn non_canonical_forks_are_ignored_whichever_way_heights_point() {
+        // fork "x" has the higher burn height but fewer stacks blocks, fork "y" the lower burn
+        // height but more: neither is pox-valid, so neither may win
+        let tip = tip_for("fork", |dir| {
+            write_sortition_db(
+                dir,
+                EPOCH_30,
+                &[
+                    ("a", "a", 3025, true, 0),
+                    ("b", "a", 3026, true, 0),
+                    ("x", "b", 3027, false, 0),
+                    ("y", "a", 3026, false, 0),
+                ],
+                &[("b", 10602), ("x", 10599), ("y", 10650)],
+            )
+        });
+        assert_eq!(tip.bitcoin, Some(3026));
+        assert_eq!(tip.stacks, Some(10602));
+    }
+
+    #[test]
+    fn epoch2_tip_comes_from_the_snapshot() {
+        let tip = tip_for("epoch2", |dir| {
+            write_sortition_db(dir, 0x02050, &[("a", "a", 900, true, 726)], &[])
+        });
+        assert_eq!(tip.bitcoin, Some(900));
+        assert_eq!(tip.stacks, Some(726));
+    }
+
+    #[test]
+    fn nakamoto_without_recorded_tip_reports_note() {
+        let tip = tip_for("none", |dir| {
+            write_sortition_db(dir, EPOCH_30, &[("a", "a", 3026, true, 0)], &[])
+        });
+        assert_eq!(tip.bitcoin, Some(3026));
+        assert_eq!(tip.stacks, None);
+        assert!(tip.note.unwrap().contains("no canonical stacks tip"));
     }
 
     #[test]
