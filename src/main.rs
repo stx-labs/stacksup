@@ -170,6 +170,7 @@ enum ServiceArg {
 }
 
 fn main() {
+    utils::interrupt::install();
     if let Err(e) = run() {
         // `{e:#}` renders the whole context chain on one line; colored degrades to plain text when
         // stderr isn't a terminal.
